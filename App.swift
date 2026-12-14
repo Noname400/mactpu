@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-private func sysString(_ name: String) -> String? {
+func sysString(_ name: String) -> String? {
     var size = 0
     guard sysctlbyname(name, nil, &size, nil, 0) == 0, (1...1024).contains(size) else { return nil }
     var chars = [CChar](repeating: 0, count: size + 1)
@@ -25,6 +25,12 @@ struct Report: Codable {
     let recommendation: String?
     let recommendedRPM: [Int]?
     let hardwareWrites = false
+    // Local sampling metadata is not part of the CLI JSON contract.
+    var sampledAt = ContinuousClock.now
+    var applications: [CPUProcess] = []
+    var trend: Double? = nil
+    var age: Duration { sampledAt.duration(to: .now) }
+    var permitsQuiet: Bool { quietAllowed(thermal, zones.map(\.celsius), trend, age) }
 
     private enum CodingKeys: String, CodingKey {
         case profile, model, chip, thermal, smcConnected, fanCount, fans, zones, processes
@@ -66,7 +72,7 @@ final class Monitor {
         }
     }
 
-    private func processes() -> [CPUProcess] {
+    private func processes(_ applications: inout [CPUProcess]) -> [CPUProcess] {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/ps")
         proc.arguments = ["-axww", "-o", "pid=", "-o", "%cpu=", "-o", "comm="]
@@ -78,18 +84,32 @@ final class Monitor {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         guard proc.terminationStatus == 0 else { return [] }
-        return Array(topCPU(String(decoding: data, as: UTF8.self)).lazy
-            .filter { $0.pid != Int(getpid()) && $0.pid != Int(proc.processIdentifier) }.prefix(5))
+        let text = String(decoding: data, as: UTF8.self)
+        let ignored = Set([Int(getpid()), Int(proc.processIdentifier)])
+        #if NATIVE
+        applications = Array(topCPU(text, byApp: true, excluding: ignored).prefix(10))
+        #endif
+        return Array(topCPU(text, excluding: ignored).prefix(5))
     }
 
     func sample(_ profile: Profile) -> Report {
+        let sampledAt = ContinuousClock.now
         let thermal = ProcessInfo.processInfo.thermalState
         let count = read("FNum", 0...10).flatMap(Int.init(exactly:))
         let fans = (0..<(count ?? 0)).map { i in
             Fan(id: i, rpm: readRPM("F\(i)Ac"), min: readRPM("F\(i)Mn"), max: readRPM("F\(i)Mx"))
         }
         let zones = zones()
-        let jobs = processes()
+        let state: String
+        switch thermal {
+        case .nominal: state = "nominal"
+        case .fair: state = "fair"
+        case .serious: state = "serious"
+        case .critical: state = "critical"
+        @unknown default: state = "unknown"
+        }
+        var applications: [CPUProcess] = []
+        let jobs = collectProcesses(state) ? processes(&applications) : []
         let hot = zones.filter { $0.name == "CPU" || $0.name == "GPU" }.max { $0.celsius < $1.celsius }
         let now = ProcessInfo.processInfo.systemUptime
         var trend: Double?
@@ -101,35 +121,26 @@ final class Monitor {
         let target: [Int]?
         if case .boost(let rpm) = plan(profile, thermal, hot?.celsius, trend, fans) { target = rpm }
         else { target = nil }
-        if profile == .off { advice = nil }
-        else if thermal == .critical || thermal == .serious {
-            advice = "Сохраните работу и приостановите тяжёлые задачи; проверьте вентиляцию."
-        } else if hot?.name == "GPU", (hot?.celsius ?? 0) >= 75 {
+        if let warning = safetyWarning(state, zones.map(\.name)) { advice = warning }
+        else if profile == .off { advice = nil }
+        else if hot?.name == "GPU", (hot?.celsius ?? 0) >= 75 {
             advice = "Горячее всего в зоне GPU. Проверьте рендеринг, видео и внешние дисплеи."
         } else if let first = jobs.first, first.cpu >= 60, thermal == .fair || (hot?.celsius ?? 0) >= 70 {
             advice = "Проверьте \(first.name): лидер по CPU, но не доказанный источник нагрева."
         } else if count == nil || hot == nil {
             advice = "Часть датчиков недоступна. Не делайте выводов по отсутствующим показаниям."
         } else { advice = "Оставьте управление вентиляторами macOS." }
-        let state: String
-        switch thermal {
-        case .nominal: state = "nominal"
-        case .fair: state = "fair"
-        case .serious: state = "serious"
-        case .critical: state = "critical"
-        @unknown default: state = "unknown"
-        }
         return Report(profile: profile.rawValue, model: model, chip: chip, thermal: state,
             smcConnected: connection != 0, fanCount: count, fans: fans, zones: zones, processes: jobs,
-            recommendation: advice, recommendedRPM: target)
+            recommendation: advice, recommendedRPM: target, sampledAt: sampledAt, applications: applications, trend: trend)
     }
 }
 
 #if !NATIVE
 @main private struct App {
-    static let usage = "mactpu [--once | --json] [--mode auto|smart|quiet|off]"
+    static let usage = "mactpu [--once | --json] [--mode smart|quiet|off]"
     static func main() throws {
-        var profile = Profile.auto
+        var profile = Profile.smart
         var format = ""
         var args = ArraySlice(CommandLine.arguments.dropFirst())
         var modeSpecified = false
@@ -150,20 +161,20 @@ final class Monitor {
         } else {
             while true {
                 print("\u{001B}[2J\u{001B}[H" + render(monitor.sample(profile), profile))
-                print("1 Авто · 2 Интеллектуальный · 3 Тихий · 4 Выключено · q Выход (Enter)")
+                print("1 Умный · 2 Тихий · 3 Выключено · q Выход (Enter)")
                 fflush(stdout)
                 var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
                 let ready = poll(&input, 1, 2000)
                 if ready == 0 || (ready < 0 && errno == EINTR) { continue }
                 guard ready > 0, let line = readLine() else { return }
                 if line == "q" { return }
-                if let i = Int(line), (1...4).contains(i) { profile = Profile.allCases[i - 1] }
+                if let i = Int(line), (1...Profile.allCases.count).contains(i) { profile = Profile.allCases[i - 1] }
             }
         }
     }
 
     private static func render(_ r: Report, _ p: Profile) -> String {
-        var lines = ["mactpu  |  \(r.chip) (\(r.model))", "Режим: \(p.title)  |  Вентиляторы: macOS (только чтение)",
+        var lines = ["mactpu  |  \(r.chip) (\(r.model))", "Режим: \(p.title)  |  Мониторинг (только чтение)",
                      "Тепловой статус macOS: \(r.thermal)", ""]
         if r.fans.isEmpty { lines.append(r.fanCount == 0 ? "Вентиляторов не обнаружено." : "Число вентиляторов неизвестно.") }
         for f in r.fans {
@@ -178,6 +189,7 @@ final class Monitor {
         for job in r.processes {
             lines.append(String(format: "  %6.1f%%  %@ [PID %d]", job.cpu, String(job.name.prefix(48)), job.pid))
         }
+        if p == .quiet { lines.append("Фиксация общих оборотов доступна только в mactpu.app.") }
         if let targets = r.recommendedRPM {
             lines += ["", "Расчётное усиление охлаждения (не применяется): " + targets.map(String.init).joined(separator: " / ") + " об/мин"]
         }

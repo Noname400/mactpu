@@ -7,7 +7,8 @@ import time
 
 binary = '.build/mactpu'
 report = json.loads(subprocess.check_output([binary, '--json']))
-assert report['profile'] == 'auto' and report['hardwareWrites'] is False
+assert report['profile'] == 'smart' and report['hardwareWrites'] is False
+assert subprocess.run([binary, '--mode', 'auto'], capture_output=True).returncode == 2
 assert 'thermal' in report and 'fans' in report
 assert subprocess.run([binary, '--invalid'], capture_output=True).returncode == 2
 master, slave = pty.openpty()
@@ -25,8 +26,8 @@ def expect(text):
     raise AssertionError((text, pending.decode(errors='replace')))
 
 try:
-    expect('Режим: Авто')
-    for key, title in [('2', 'Интеллектуальный'), ('3', 'Тихий'), ('4', 'Выключено'), ('1', 'Авто')]:
+    expect('Режим: Умный')
+    for key, title in [('2', 'Тихий'), ('3', 'Выключено'), ('1', 'Умный')]:
         os.write(master, (key + '\n').encode())
         expect('Режим: ' + title)
     os.write(master, b'q\n')
@@ -36,4 +37,4 @@ finally:
         proc.kill()
         proc.wait()
     os.close(master)
-print('CLI JSON and four TUI profile transitions passed')
+print('CLI JSON and three TUI profile transitions passed')

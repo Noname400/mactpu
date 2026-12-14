@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+[ "$3" = / ] || exit 1
+uid=$(/usr/bin/stat -f %u /dev/console)
+[ "$uid" -ge 501 ] || exit 1
+label=local.mactpu.control
+plist=/Library/LaunchDaemons/$label.plist
+helper=/Library/PrivilegedHelperTools/local.mactpu.turbo
+/usr/sbin/chown root:wheel "$helper"
+/bin/chmod 755 "$helper"
+if /bin/launchctl print system/local.mactpu.control >/dev/null 2>&1; then
+    [ "$(/usr/bin/plutil -extract ProgramArguments.2 raw -o - "$plist")" = "$uid" ] || exit 1
+    /bin/launchctl kickstart -k system/local.mactpu.control
+    exit 0
+fi
+stage=$(/usr/bin/mktemp /Library/LaunchDaemons/.mactpu.XXXXXXXX)
+trap '/bin/rm -f "$stage"' EXIT
+/usr/bin/plutil -create xml1 "$stage"
+/usr/bin/plutil -insert Label -string "$label" "$stage"
+/usr/bin/plutil -insert ProgramArguments -json "[\"$helper\",\"--serve\",\"$uid\"]" "$stage"
+/usr/bin/plutil -insert KeepAlive -bool true "$stage"
+/usr/bin/plutil -insert ProcessType -string Background "$stage"
+/usr/sbin/chown root:wheel "$stage"
+/bin/chmod 644 "$stage"
+/bin/mv -f "$stage" "$plist"
+/bin/launchctl bootstrap system /Library/LaunchDaemons/local.mactpu.control.plist

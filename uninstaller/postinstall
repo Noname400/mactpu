@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+[ "$3" = / ] || exit 1
+if /bin/launchctl print system/local.mactpu.control >/dev/null 2>&1; then
+    /bin/launchctl bootout system/local.mactpu.control
+fi
+if /bin/launchctl print system/local.mactpu.control >/dev/null 2>&1; then exit 1; fi
+/bin/rm -f /Library/LaunchDaemons/local.mactpu.control.plist /Library/PrivilegedHelperTools/local.mactpu.turbo /var/run/mactpu.sock
+/usr/sbin/pkgutil --forget local.mactpu.turbo >/dev/null 2>&1 || true

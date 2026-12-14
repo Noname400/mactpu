@@ -1,0 +1,20 @@
+#!/bin/sh
+# Shared by installer and removal package. Do not interrupt an active session.
+set -eu
+[ "$3" = / ] || exit 1
+helper=/Library/PrivilegedHelperTools/local.mactpu.turbo
+plist=/Library/LaunchDaemons/local.mactpu.control.plist
+[ ! -L "$helper" ] && [ ! -L "$plist" ] || exit 1
+if /usr/bin/pgrep -x mactpu >/dev/null; then
+    printf '%s\n' 'Quit mactpu before changing the service.' >&2
+    exit 1
+fi
+if [ -e "$helper" ]; then
+    [ "$(/usr/bin/stat -f '%u:%Lp' "$helper")" = 0:755 ] || exit 1
+    if /usr/bin/pgrep -f '^/Library/PrivilegedHelperTools/local[.]mactpu[.]turbo --session' >/dev/null; then exit 1; fi
+    "$helper" --probe | /usr/bin/grep -q 'automatic=1 ' || exit 1
+fi
+if [ -e "$plist" ]; then
+    [ "$(/usr/bin/plutil -extract Label raw -o - "$plist")" = local.mactpu.control ] || exit 1
+    [ "$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$plist")" = "$helper" ] || exit 1
+fi

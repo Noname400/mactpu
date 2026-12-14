@@ -1,9 +1,11 @@
 import SwiftUI
 import Charts
+import Combine
 import AppKit
+import UserNotifications
 
 private enum SectionID: String, CaseIterable, Identifiable {
-    case overview = "Обзор", history = "История", cooling = "Охлаждение", sensors = "Датчики"
+    case overview = "Обзор", history = "История", cooling = "Охлаждение", sensors = "Датчики", diagnostics = "Диагностика"
     var id: Self { self }
     var symbol: String {
         switch self {
@@ -11,6 +13,7 @@ private enum SectionID: String, CaseIterable, Identifiable {
         case .history: "clock.arrow.circlepath"
         case .cooling: "fanblades"
         case .sensors: "cpu"
+        case .diagnostics: "stethoscope"
         }
     }
 }
@@ -48,9 +51,43 @@ private actor Reader {
 
 @MainActor private final class Dashboard: ObservableObject {
     @Published var page = SectionID.overview
-    @Published var profile = Profile.auto
+    let turbo = TurboSession(allowWrites: !CommandLine.arguments.contains("--smoke-ui"))
+    private let defaults: UserDefaults
+    private var sessionUpdates: AnyCancellable?
+    @Published var profile: Profile {
+        didSet {
+            defaults.set(profile.rawValue, forKey: "coolingProfile")
+            turbo.cancel()
+        }
+    }
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        profile = defaults.string(forKey: "coolingProfile").flatMap(Profile.init(rawValue:)) ?? .smart
+        sessionUpdates = turbo.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+    }
+    func stopControl() { profile = .off }
     @Published private(set) var samples: [Sample] = []
     private let reader = Reader()
+    private var alerts = ThermalAlerts()
+    private(set) var statistics: [UsageWindow.Row] = []
+    var advice: String? {
+        guard profile != .off, let r = latest, let first = statistics.first, first.sustained else { return nil }
+        return loadAdvice(r.thermal, cpu: r.zones.first { $0.name == "CPU" }?.celsius,
+                          gpu: r.zones.first { $0.name == "GPU" }?.celsius, leader: first.name)
+    }
+    private func notify(_ report: Report) {
+        guard !CommandLine.arguments.contains("--smoke-ui"), defaults.bool(forKey: "heatAlerts") else {
+            alerts = ThermalAlerts(); return
+        }
+        guard alerts.trigger(report.thermal) else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "mactpu · " + report.status
+        content.body = safetyWarning(report.thermal, []) ?? report.status
+        let request = UNNotificationRequest(identifier: "mactpu.heat", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { error in
+            if error != nil { NSLog("mactpu: не удалось отправить уведомление о нагреве") }
+        }
+    }
     private var worker: Task<Void, Never>?
     var latest: Report? { samples.last?.report }
 
@@ -58,9 +95,14 @@ private actor Reader {
         let requested = profile
         let value = await reader.read(requested)
         guard requested == profile else { return }
+        turbo.update(value.report)
+        notify(value.report)
         samples.append(value)
         let cutoff = value.id.addingTimeInterval(-900)
         while let first = samples.first, first.id < cutoff || samples.count > 451 { samples.removeFirst() }
+        var window = UsageWindow()
+        for sample in samples { window.add(sample.report.applications, at: sample.id.timeIntervalSinceReferenceDate) }
+        statistics = window.rows
     }
     func start() {
         guard worker == nil else { return }
@@ -75,27 +117,108 @@ private actor Reader {
 
 private func degrees(_ n: Double?) -> String { n.map { String(format: "%.1f °C", $0) } ?? "—" }
 
-private struct Temperatures: View {
+private enum MenuReading: String, CaseIterable {
+    case peak = "Самая горячая зона", cpu = "CPU", gpu = "GPU", fans = "Обороты", icon = "Только значок"
+
+    func text(_ report: Report?) -> String {
+        if self == .icon { return "" }
+        guard let report else { return "—" }
+        if self == .fans { return report.fans.compactMap(\.rpm).max().map { "\($0) RPM" } ?? "—" }
+        let zone = self == .peak ? report.hottest : report.zones.first { $0.name == rawValue }
+        return zone.map { String(format: "%.0f°", $0.celsius) } ?? "—"
+    }
+}
+
+private struct Preferences: View {
+    @AppStorage("menuReading") private var reading = MenuReading.peak
+    @AppStorage("historyMinutes") private var minutes = 15
+    @AppStorage("showKeys") private var keys = false
+    @AppStorage("heatAlerts") private var enabled = false
+    @State private var requesting = false
+    @State private var notice = ""
+    private func configure(_ on: Bool) {
+        guard on else { enabled = false; notice = ""; return }
+        requesting = true
+        Task { @MainActor in
+            defer { requesting = false }
+            do {
+                enabled = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
+                notice = enabled ? "" : "Разрешите уведомления для mactpu в настройках macOS."
+            } catch { enabled = false; notice = "Не удалось запросить разрешение macOS." }
+        }
+    }
+    var body: some View {
+        Form {
+            Section("Строка меню") {
+                Picker("Показатель", selection: $reading) {
+                    ForEach(MenuReading.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                if reading == .fans { Text("Показываются наибольшие фактические обороты.").foregroundStyle(.secondary) }
+            }
+            Section("Уведомления") {
+                Toggle("Сильный и критический нагрев по данным macOS", isOn: Binding(get: { enabled }, set: configure)).disabled(requesting)
+                if !notice.isEmpty { Text(notice).foregroundStyle(.orange) }
+            }
+            Section("Мониторинг") {
+                Picker("Интервал истории", selection: $minutes) {
+                    ForEach([1, 5, 15], id: \.self) { Text("\($0) мин").tag($0) }
+                }.pickerStyle(.segmented)
+                Toggle("Показывать ключи SMC в датчиках", isOn: $keys)
+                Text("Последние 15 минут хранятся в памяти до выхода из приложения.").foregroundStyle(.secondary)
+            }
+        }.formStyle(.grouped).frame(width: 480, height: 440)
+    }
+}
+
+private struct TrendChart: View {
     let samples: [Sample]
     @Binding var cursor: Date?
-    var body: some View {
-        Chart {
-            ForEach(samples) { sample in
-                ForEach(sample.report.zones, id: \.name) { zone in
-                    LineMark(x: .value("Время", sample.id), y: .value("°C", zone.celsius))
-                        .foregroundStyle(by: .value("Зона", zone.name))
-                        .symbol(by: .value("Зона", zone.name))
-                        .symbolSize(samples.count < 8 ? 22 : 0)
-                }
+    var rpm = false
+    struct Point: Identifiable {
+        let time: Date, name: String, segment: String, value: Double
+        var id: String { "\(time.timeIntervalSinceReferenceDate):\(name)" }
+    }
+    var points: [Point] {
+        var result: [Point] = []
+        var segments = PlotSegments()
+        for sample in samples {
+            let readings: [(String, Double)] = rpm ? sample.report.fans.compactMap { fan in
+                fan.rpm.map { ("№ \(fan.id + 1)", Double($0)) }
+            } : sample.report.zones.map { ($0.name, $0.celsius) }
+            for (name, value) in readings {
+                let key = segments.next(name, at: sample.id.timeIntervalSinceReferenceDate)
+                result.append(Point(time: sample.id, name: name, segment: key, value: value))
             }
-            if let cursor { RuleMark(x: .value("Выбрано", cursor)).foregroundStyle(.secondary) }
+            segments.endFrame()
         }
-        .chartForegroundStyleScale(["CPU": Color.teal, "GPU": Color.indigo, "NAND": Color.orange])
-        .chartYAxis { AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) }
-        .chartXAxis { AxisMarks(values: .automatic(desiredCount: 4)) { _ in
-            AxisGridLine(); AxisValueLabel(format: .dateTime.hour().minute().second())
-        } }
-        .chartXSelection(value: $cursor)
+        return result
+    }
+    var body: some View {
+        let data = points
+        let domain = plotDomain(samples.map { $0.id.timeIntervalSinceReferenceDate })
+        let start = Date(timeIntervalSinceReferenceDate: domain.lowerBound)
+        let end = Date(timeIntervalSinceReferenceDate: domain.upperBound)
+        if data.isEmpty { Text("Нет показаний за этот период").foregroundStyle(.secondary) }
+        else {
+            Chart {
+                ForEach(data) { p in
+                    LineMark(x: .value("Время", p.time), y: .value(rpm ? "об/мин" : "°C", p.value), series: .value("Участок", p.segment))
+                        .foregroundStyle(by: .value("Датчик", p.name))
+                        .symbol(by: .value("Датчик", p.name))
+                        .symbolSize(samples.count < 8 ? 22 : 7)
+                        .lineStyle(StrokeStyle(lineWidth: 1.8, dash: p.name == "GPU" || p.name == "№ 2" ? [6, 3] : p.name == "NAND" ? [2, 3] : []))
+                }
+                if let cursor { RuleMark(x: .value("Выбрано", cursor)).foregroundStyle(.secondary) }
+            }
+            .chartForegroundStyleScale(domain: rpm ? Array(Set(data.map(\.name))).sorted() : ["CPU", "GPU", "NAND"], range: [Color.teal, .indigo, .orange])
+            .chartXScale(domain: start...end)
+            .chartYScale(domain: .automatic(includesZero: false))
+            .chartYAxis { AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) }
+            .chartXAxis { AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                AxisGridLine(); AxisValueLabel(format: .dateTime.hour().minute().second())
+            } }
+            .chartXSelection(value: $cursor)
+        }
     }
 }
 
@@ -107,19 +230,65 @@ private struct FanList: View {
             if r.fans.isEmpty { Text(r.fanCount == 0 ? "Нет вентиляторов" : "Нет данных об оборотах").foregroundStyle(.secondary) }
             ForEach(r.fans, id: \.id) { fan in
                 HStack(spacing: 10) {
-                    Image(systemName: "fanblades").font(.title2).foregroundStyle(Color.teal)
+                    if let rpm = fan.rpm, let limit = fan.max, limit > 0 {
+                        Gauge(value: Double(max(0, min(rpm, limit))), in: 0...Double(limit)) {
+                            Image(systemName: "fanblades")
+                        } currentValueLabel: {
+                            Text(Double(rpm) / Double(limit), format: .percent.precision(.fractionLength(0)))
+                        }.gaugeStyle(.accessoryCircular).tint(fan.id == 0 ? Color.teal : Color.indigo)
+                            .accessibilityHidden(true)
+                    } else { Image(systemName: "fanblades").font(.title2).foregroundStyle(.secondary) }
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text("№ \(fan.id + 1)")
                             Spacer()
                             Text((fan.rpm.map(String.init) ?? "—") + " об/мин").monospacedDigit().bold()
                         }
-                        if let rpm = fan.rpm, let max = fan.max, max > 0 {
-                            ProgressView(value: Double(min(rpm, max)), total: Double(max)).tint(.teal)
+                        if let limit = fan.max {
+                            Text("Максимум \(String(limit)) об/мин").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+private struct QuietControl: View {
+    @ObservedObject var session: TurboSession
+    let report: Report
+    @State private var supervised = false
+    @AppStorage("quietRPM") private var saved = 1800
+
+    var body: some View {
+        if session.compatible(report), report.fans.count == 2, let range = quietRange(report.fans) {
+            let rpm = min(range.upperBound, max(range.lowerBound, saved))
+            let binding = Binding<Double>(get: { Double(rpm) }, set: { saved = Int($0.rounded()) })
+            HStack {
+                Text("Все вентиляторы")
+                Spacer()
+                Text("\(String(rpm)) об/мин").monospacedDigit().bold()
+            }
+            Slider(value: binding, in: Double(range.lowerBound)...Double(range.upperBound), step: 1)
+                .accessibilityLabel("Общие обороты вентиляторов")
+                .accessibilityValue("\(String(rpm)) об/мин")
+                .disabled(session.pending)
+            HStack {
+                Text(String(range.lowerBound)); Spacer(); Text(String(range.upperBound))
+            }.font(.caption).foregroundStyle(.secondary)
+            if !session.pending {
+                if session.access == .ready && session.safe(report) {
+                    Toggle("Я буду следить за нагревом", isOn: $supervised)
+                    Button("Зафиксировать на 1 час") {
+                        supervised = false
+                        session.start(report, .fixed(rpm))
+                    }.buttonStyle(.borderedProminent).disabled(!supervised || !report.permitsQuiet)
+                }
+                Text("При фиксации запрос macOS не виден. Быстрый нагрев от 70 °C, 75 °C, потеря данных или статус выше нормы отменяют фиксацию.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        } else {
+            Text("Общая скорость недоступна для этой конфигурации.")
         }
     }
 }
@@ -129,19 +298,32 @@ private struct Profiles: View {
     let r: Report
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Picker("Профиль рекомендаций", selection: $model.profile) {
+            TurboControl(turbo: model.turbo, report: r, stop: model.stopControl)
+            HStack {
                 ForEach(Profile.allCases, id: \.self) { mode in
-                    Text(mode == .smart ? "Умный" : mode.title).tag(mode)
+                    let selected = model.profile == mode && (!model.turbo.pending || model.turbo.mode?.underlyingProfile == mode)
+                    Button { model.profile = mode } label: {
+                        HStack(spacing: 3) {
+                            if selected { Image(systemName: "checkmark") }
+                            Text(mode.title).lineLimit(1)
+                        }.frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent).tint(selected ? Color.accentColor : Color.gray)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-            }.pickerStyle(.segmented).labelsHidden()
-            if model.profile == .off {
+            }
+            if model.profile == .quiet && (!model.turbo.pending || model.turbo.mode?.underlyingProfile == .quiet) {
+                QuietControl(session: model.turbo, report: r)
+            } else if model.turbo.pending {
+                Text("Смена режима отменяет текущий запрос.").foregroundStyle(.secondary)
+            } else if model.profile == .off {
                 Text("Советы выключены. Охлаждение продолжает работать.")
             } else if r.profile != model.profile.rawValue {
                 Text("Обновляем рекомендации…")
-            } else if let target = r.recommendedRPM {
+            } else if let target = r.recommendedRPM, safetyWarning(r.thermal, r.zones.map(\.name)) == nil {
                 Text("Расчёт, не применяется: " + target.map(String.init).joined(separator: " / ") + " об/мин").bold()
                 if let advice = r.recommendation, advice != "Оставьте управление вентиляторами macOS." { Text(advice) }
-            } else if let advice = r.recommendation { Text(advice) }
+            } else if let advice = r.recommendation, safetyWarning(r.thermal, r.zones.map(\.name)) == nil { Text(advice) }
         }.fixedSize(horizontal: false, vertical: true)
     }
 }
@@ -165,8 +347,10 @@ private struct Processes: View {
     let report: Report
     var body: some View {
         VStack(spacing: 9) {
-            HStack { Text("Нагрузка процессов").font(.headline); Spacer(); Text("100% = одно ядро").foregroundStyle(.secondary) }
-            if report.processes.isEmpty { Text("Нет данных о процессах") }
+            HStack { Text("Нагрузка на CPU").font(.headline); Spacer(); Text("100% = одно ядро").foregroundStyle(.secondary) }
+            Text("Высокая нагрузка может объяснить нагрев, но не доказывает его причину.")
+                .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            if report.processes.isEmpty { Text(collectProcesses(report.thermal) ? "Нет данных о процессах" : "Опрос процессов приостановлен для снижения нагрузки.") }
             ForEach(report.processes, id: \.pid) { job in
                 HStack {
                     Text(job.name).lineLimit(1).truncationMode(.middle)
@@ -179,14 +363,54 @@ private struct Processes: View {
     }
 }
 
+private struct Diagnostics: View {
+    @ObservedObject var model: Dashboard
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Нагрузка приложений · до 15 минут").font(.headline)
+            if let advice = model.advice { Label(advice, systemImage: "lightbulb") }
+            else if !model.statistics.contains(where: \.sustained) {
+                Text("Сейчас нет подтверждённой нагрузки от 60 % одного ядра в течение 30 секунд.")
+            }
+            if model.statistics.isEmpty { Text("Нет данных о приложениях").foregroundStyle(.secondary) }
+            else {
+                Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 10) {
+                    GridRow {
+                        Text("Программа").gridColumnAlignment(.leading)
+                        Text("Средняя"); Text("Пик"); Text("Сейчас ≥60 %"); Text("Рекорд")
+                    }.font(.caption).foregroundStyle(.secondary)
+                    ForEach(model.statistics.prefix(12), id: \.name) { row in
+                        GridRow {
+                            Text(row.name).lineLimit(1).truncationMode(.middle).help(row.name)
+                            Text(String(format: "%.1f %%", row.average))
+                            Text(String(format: "%.1f %%", row.peak))
+                            Text(row.previousHigh == nil ? "—" : "\(Int(row.streak)) с").bold(row.sustained)
+                            Text("\(Int(row.longest)) с")
+                        }.monospacedDigit()
+                    }
+                }
+            }
+            Text("100 % — одно ядро. Группируем по имени приложения или команды. Средняя и пик учитывают только попадания в десятку лидеров CPU. Пропуск прерывает серию. Это не измерение тепла от программы.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct Workspace: View {
     @ObservedObject var model: Dashboard
     @State private var cursor: Date?
-    @State private var showKeys = false
+    @AppStorage("showKeys") private var showKeys = false
+    @AppStorage("historyMinutes") private var minutes = 15
+    private var visible: [Sample] {
+        guard let end = model.samples.last?.id else { return [] }
+        return model.samples.filter { end.timeIntervalSince($0.id) <= Double(minutes * 60) }
+    }
     @State private var query = ""
     private var chosen: Sample? {
         guard let cursor else { return model.samples.last }
-        return model.samples.min { abs($0.id.timeIntervalSince(cursor)) < abs($1.id.timeIntervalSince(cursor)) }
+        let nearest = visible.min { abs($0.id.timeIntervalSince(cursor)) < abs($1.id.timeIntervalSince(cursor)) }
+        guard let nearest, abs(nearest.id.timeIntervalSince(cursor)) < 3 else { return nil }
+        return nearest
     }
     var body: some View {
         NavigationSplitView {
@@ -205,9 +429,12 @@ private struct Workspace: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         HStack {
-                            Label("Только наблюдение", systemImage: "eye").foregroundStyle(.secondary)
+                            Label(model.turbo.mode?.title ?? model.profile.title, systemImage: model.turbo.pending ? "fanblades" : "eye").foregroundStyle(.secondary)
                             Spacer()
                             if let date = model.samples.last?.id { Text(date, style: .time).foregroundStyle(.secondary) }
+                        }
+                        if model.page == .history || model.page == .sensors || model.page == .diagnostics {
+                            TurboControl(turbo: model.turbo, report: r, stop: model.stopControl)
                         }
                         content(r)
                     }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
@@ -224,15 +451,26 @@ private struct Workspace: View {
             }
             Profiles(model: model, r: r).padding(14).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
             HStack { Text("Температура · °C").font(.headline); Spacer(); Button("История →") { model.page = .history }.buttonStyle(.link) }
-            if !r.zones.isEmpty { Temperatures(samples: model.samples, cursor: $cursor).frame(height: 158) }
+            if !r.zones.isEmpty { TrendChart(samples: visible, cursor: $cursor).frame(height: 158) }
+            if let advice = model.advice { Label(advice, systemImage: "lightbulb") }
+            Divider(); Processes(report: r)
+        case .diagnostics:
+            Diagnostics(model: model)
             Divider(); Processes(report: r)
         case .history:
             HStack {
-                Text("Последние 15 минут · °C").font(.headline)
+                Picker("Период", selection: $minutes) {
+                    ForEach([1, 5, 15], id: \.self) { Text("\($0) мин").tag($0) }
+                }.pickerStyle(.segmented).frame(width: 260).onChange(of: minutes) { cursor = nil }
                 Spacer(); Button("Сейчас") { cursor = nil }.disabled(cursor == nil)
             }
             if model.samples.count < 2 { Text("Собираем историю…") }
-            Temperatures(samples: model.samples, cursor: $cursor).frame(height: 220)
+            let window = visible
+            Text("Температура · °C").font(.headline)
+            TrendChart(samples: window, cursor: $cursor).frame(height: 155)
+            Text("Вентиляторы · об/мин").font(.headline)
+            TrendChart(samples: window, cursor: $cursor, rpm: true).frame(height: 135)
+            if chosen == nil && cursor != nil { Text("Нет замера в выбранное время").foregroundStyle(.secondary) }
             if let s = chosen {
                 HStack { Text(s.id, format: .dateTime.hour().minute().second()).bold(); Spacer(); Text(s.report.status) }
                 Text(s.report.zones.map { "\($0.name) \(degrees($0.celsius))" }.joined(separator: "   ")).monospacedDigit()
@@ -240,9 +478,10 @@ private struct Workspace: View {
             }
         case .cooling:
             FanList(r: r); Divider()
-            Text("Профиль рекомендаций").font(.headline)
+            Text("Режим охлаждения").font(.headline)
             Profiles(model: model, r: r)
-            Text("Профили меняют только рекомендации. Приложение не записывает значения в SMC и не останавливает вентиляторы.").foregroundStyle(.secondary)
+            ServicePanel(turbo: model.turbo)
+            Text("Умный: максимум по CPU/GPU после двух замеров от 85 °C, сразу при 90 °C или серьёзном нагреве macOS. MAX — до смены режима. Остудить — 2 минуты.").foregroundStyle(.secondary)
             ForEach(r.fans, id: \.id) { f in
                 LabeledContent("Диапазон № \(f.id + 1)", value: "\(f.min.map(String.init) ?? "—") – \(f.max.map(String.init) ?? "—") об/мин")
             }
@@ -270,14 +509,17 @@ private struct Compact: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let r = model.latest {
-                HStack { Text(r.chip).bold(); Spacer(); Text("Только наблюдение").foregroundStyle(.secondary) }
-                Summary(r: r); Divider(); FanList(r: r); Profiles(model: model, r: r)
-                if !r.zones.isEmpty { Temperatures(samples: model.samples, cursor: .constant(nil)).frame(height: 100) }
+                HStack { Text(r.chip).bold(); Spacer(); Text(model.turbo.mode?.title ?? model.profile.title).foregroundStyle(.secondary) }
+                Summary(r: r); Divider(); FanList(r: r)
+                ScrollView { Profiles(model: model, r: r).frame(maxWidth: .infinity, alignment: .leading) }
+                    .frame(height: model.profile == .quiet ? 290 : 185)
+
             } else { ProgressView() }
             Divider()
             HStack {
                 Button("Открыть mactpu") { openWindow(id: "dashboard"); NSApp.activate(ignoringOtherApps: true) }
-                Spacer(); Button("Выход") { NSApp.terminate(nil) }
+                Spacer(); SettingsLink { Label("Настройки", systemImage: "gearshape").labelStyle(.iconOnly) }
+                Button("Выход") { NSApp.terminate(nil) }
             }
         }.padding(18).frame(width: 380)
     }
@@ -285,28 +527,55 @@ private struct Compact: View {
 
 @main private struct NativeApp: App {
     @StateObject private var model = Dashboard()
+    @AppStorage("menuReading") private var reading = MenuReading.peak
     var body: some Scene {
         Window("mactpu", id: "dashboard") {
             Workspace(model: model).onAppear { model.start() }
         }.defaultSize(width: 930, height: 720)
+        Settings { Preferences() }
         MenuBarExtra {
             Compact(model: model)
         } label: {
             Image(systemName: "fanblades")
-            Text(model.latest?.hottest.map { String(format: "%.0f°", $0.celsius) } ?? "—").monospacedDigit()
+            if reading != .icon { Text(reading.text(model.latest)).monospacedDigit() }
         }.menuBarExtraStyle(.window)
     }
 
     init() {
+        if CommandLine.arguments.contains("--turbo-status") {
+            print(TurboSession.installed ? "helper-ready" : TurboSession.package != nil ? "installer-ready" : "installer-missing")
+            exit(0)
+        }
+
+        signal(SIGPIPE, SIG_IGN)
         if CommandLine.arguments.contains("--smoke-ui") {
             _ = NSApplication.shared
-            let state = Dashboard()
+            let suite = "local.mactpu.tests." + UUID().uuidString
+            let prefs = UserDefaults(suiteName: suite)!
+            let state = Dashboard(defaults: prefs)
             Task { @MainActor in
-                await state.refresh(); state.profile = .smart; await state.refresh()
-                guard let report = state.latest, report.profile == "smart", !report.hardwareWrites else { exit(1) }
+                guard Cooling.chill.command == 120, Cooling.maximum.command == -1,
+                      Cooling.heat.command == -1, Cooling.turbo.command == 300,
+                      Cooling.fixed(1800).command == 1800 else { exit(3) }
+                await state.refresh(); guard state.latest?.profile == "smart" else { exit(1) }
+                guard ServiceAccess.resolve(present: false, authorized: false, connected: false) == .absent,
+                      ServiceAccess.resolve(present: true, authorized: false, connected: true) == .blocked,
+                      ServiceAccess.resolve(present: true, authorized: true, connected: false) == .offline,
+                      ServiceAccess.resolve(present: true, authorized: true, connected: true) == .ready,
+                      !TurboSession.supports(model: "Mac16,5", build: "other"),
+                      !TurboSession.supports(model: "other", build: "26B131"),
+                      TurboSession.supports(model: "Mac16,5", build: "26B131") else { exit(6) }
+                guard ServiceAccess.resolve(present: true, authorized: true, connected: false, incompatible: true) == .incompatible,
+                      TurboSession.removalPackage != nil else { exit(7) }
+                state.stopControl()
+                guard state.profile == .off, Dashboard(defaults: prefs).profile == .off else { exit(4) }
+                state.profile = .quiet; await state.refresh()
+                guard Dashboard(defaults: prefs).profile == .quiet else { exit(5) }
+                prefs.removePersistentDomain(forName: suite)
+                guard let report = state.latest, report.profile == "quiet", !report.hardwareWrites, !state.turbo.pending else { exit(1) }
                 var panels = 0
                 @MainActor func check<V: View>(_ view: V, width: CGFloat, height: CGFloat) {
-                    let host = NSHostingView(rootView: view)
+                    let host = NSHostingView(rootView: view.defaultAppStorage(prefs))
                     host.frame = NSRect(x: 0, y: 0, width: width, height: height)
                     host.layoutSubtreeIfNeeded()
                     guard host.fittingSize.width > 0 else { exit(2) }
@@ -314,6 +583,17 @@ private struct Compact: View {
                 }
                 for page in SectionID.allCases { state.page = page; check(Workspace(model: state), width: 930, height: 720) }
                 check(Compact(model: state), width: 380, height: 520)
+                check(Preferences().defaultAppStorage(prefs), width: 480, height: 440)
+                let temps = TrendChart(samples: state.samples, cursor: .constant(nil)).points
+                let speeds = TrendChart(samples: state.samples, cursor: .constant(nil), rpm: true).points
+                guard temps.map(\.value) == state.samples.flatMap({ $0.report.zones.map(\.celsius) }),
+                      speeds.map(\.value) == state.samples.flatMap({ $0.report.fans.compactMap(\.rpm).map(Double.init) }),
+                      MenuReading.icon.text(report).isEmpty, MenuReading.gpu.text(nil) == "—",
+                      MenuReading.fans.text(report) == (report.fans.compactMap(\.rpm).max().map { "\($0) RPM" } ?? "—") else { exit(8) }
+                guard !prefs.bool(forKey: "heatAlerts"),
+                      Set(state.statistics.map(\.name)) == Set(state.samples.flatMap { $0.report.applications.map(\.name) }) else { exit(9) }
+                print("diagnostics=ok notifications=off")
+                print("history=temperature,rpm")
                 print("native-panels=\(panels) samples=\(state.samples.count) model=\(report.model) fans=\(report.fans.compactMap(\.rpm)) zones=\(report.zones.map(\.name)) writes=\(report.hardwareWrites)")
                 exit(0)
             }

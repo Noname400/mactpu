@@ -1,4 +1,4 @@
-// AppleSMC transport: key-info (9) and read-bytes (5) only.
+// The GUI and CLI build only the read path. Writes are helper-only.
 #include "smc.h"
 #include <IOKit/IOKitLib.h>
 #include <math.h>
@@ -59,3 +59,34 @@ double mactpu_smc_read(uint32_t connection, const char *key) {
     }
     return NAN;
 }
+
+#ifdef TURBO_HELPER
+int turboWrite(uint32_t connection, const char *key, double value) {
+    int target = !strcmp(key,"F0Tg") || !strcmp(key,"F1Tg");
+    if (target) {
+        const char *limit = key[1]=='0' ? "F0Mx" : "F1Mx";
+        const char *floor = key[1]=='0' ? "F0Mn" : "F1Mn";
+        if (!(value>0 && value<=15000 && value<=mactpu_smc_read(connection,limit) &&
+              value>=mactpu_smc_read(connection,floor))) return 0;
+    } else if ((strcmp(key,"Ftst") && strcmp(key,"F0Md") && strcmp(key,"F1Md")) ||
+               (value!=0 && value!=1)) return 0;
+    uint8_t in[80]={0}, out[80];
+    uint32_t id=fourcc(key), size, type;
+    memcpy(in,&id,4);
+    in[42]=9;
+    if (!call(connection,in,out)) return 0;
+    memcpy(&size,out+28,4);
+    memcpy(&type,out+32,4);
+    if (target) {
+        if (size!=4 || type!=fourcc("flt ")) return 0;
+        float rpm=(float)value;
+        memcpy(in+48,&rpm,4);
+    } else {
+        if (size!=1 || type!=fourcc("ui8 ")) return 0;
+        in[48]=(uint8_t)value;
+    }
+    memcpy(in+28,&size,4);
+    in[42]=6;
+    return call(connection,in,out);
+}
+#endif
