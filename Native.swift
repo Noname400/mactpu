@@ -66,6 +66,9 @@ private actor Reader {
         sessionUpdates = turbo.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
     }
     func stopControl() { profile = .off }
+    func windowClosed() {
+        if !turbo.quitting { stopControl() }
+    }
     @Published private(set) var samples: [Sample] = []
     private let reader = Reader()
     private var alerts = ThermalAlerts()
@@ -525,18 +528,67 @@ private struct Compact: View {
     }
 }
 
+@MainActor private final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var session: TurboSession?
+    private var waiting = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let session else { return .terminateNow }
+        if waiting { return .terminateLater }
+        session.prepareToQuit()
+        guard session.pending else { return .terminateNow }
+        waiting = true
+        // AppKit switches to a modal run loop while waiting for the reply.
+        let timer = Timer(timeInterval: 0.25, repeats: true) { timer in
+            MainActor.assumeIsolated {
+                let result = session.pollRelease()
+                guard result != .waiting else { return }
+                timer.invalidate()
+                if result == .timeout {
+                    let alert = NSAlert()
+                    alert.alertStyle = .critical
+                    alert.messageText = "Не удалось подтвердить возврат управления macOS"
+                    alert.informativeText = "Проверьте вентиляторы. Если ручной режим сохраняется, перезагрузите Mac."
+                    alert.addButton(withTitle: "Проверить ещё раз")
+                    alert.addButton(withTitle: "Всё равно выйти")
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        session.retryRelease()
+                        self.waiting = false
+                        _ = self.applicationShouldTerminate(sender)
+                        return
+                    }
+                }
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        RunLoop.main.add(timer, forMode: .common)
+        return .terminateLater
+    }
+}
+
 @main private struct NativeApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    private static let menuIcon: NSImage? = {
+        guard let icon = NSImage(named: "FanTemplate") else { return nil }
+        icon.isTemplate = true
+        return icon
+    }()
     @StateObject private var model = Dashboard()
     @AppStorage("menuReading") private var reading = MenuReading.peak
     var body: some Scene {
         Window("mactpu", id: "dashboard") {
-            Workspace(model: model).onAppear { model.start() }
+            Workspace(model: model)
+                .onAppear { delegate.session = model.turbo; model.start() }
+                .onDisappear { model.windowClosed() }
         }.defaultSize(width: 930, height: 720)
         Settings { Preferences() }
         MenuBarExtra {
-            Compact(model: model)
+            Compact(model: model).onAppear { delegate.session = model.turbo; model.start() }
         } label: {
-            Image(systemName: "fanblades")
+            if let icon = Self.menuIcon {
+                Image(nsImage: icon).renderingMode(.template).accessibilityLabel("mactpu")
+            } else { Image(systemName: "fanblades").accessibilityLabel("mactpu") }
             if reading != .icon { Text(reading.text(model.latest)).monospacedDigit() }
         }.menuBarExtraStyle(.window)
     }
@@ -550,6 +602,8 @@ private struct Compact: View {
         signal(SIGPIPE, SIG_IGN)
         if CommandLine.arguments.contains("--smoke-ui") {
             _ = NSApplication.shared
+            guard let icon = Self.menuIcon, icon.isTemplate, icon.size == NSSize(width: 18, height: 18),
+                  Set(icon.representations.map(\.pixelsWide)) == [18, 36] else { exit(10) }
             let suite = "local.mactpu.tests." + UUID().uuidString
             let prefs = UserDefaults(suiteName: suite)!
             let state = Dashboard(defaults: prefs)
@@ -592,6 +646,21 @@ private struct Compact: View {
                       MenuReading.fans.text(report) == (report.fans.compactMap(\.rpm).max().map { "\($0) RPM" } ?? "—") else { exit(8) }
                 guard !prefs.bool(forKey: "heatAlerts"),
                       Set(state.statistics.map(\.name)) == Set(state.samples.flatMap { $0.report.applications.map(\.name) }) else { exit(9) }
+                state.windowClosed()
+                let delegate = AppDelegate()
+                delegate.session = state.turbo
+                guard state.profile == .off, delegate.applicationShouldTerminate(NSApp) == .terminateNow,
+                      state.turbo.quitting, state.turbo.pollRelease() == .confirmed else { exit(11) }
+                state.turbo.start(report, .maximum)
+                guard !state.turbo.pending, state.turbo.message.isEmpty else { exit(12) }
+                let start = ContinuousClock.now
+                var check = ReturnCheck(start: start)
+                guard !check.observe(closed: false, automatic: true, now: start),
+                      !check.observe(closed: true, automatic: true, now: start.advanced(by: .seconds(12))),
+                      check.queueExpired,
+                      check.observe(closed: true, automatic: true, now: start.advanced(by: .seconds(13))) else { exit(13) }
+                prefs.removePersistentDomain(forName: suite)
+                print("shutdown=idle,release,timeout window=off")
                 print("diagnostics=ok notifications=off")
                 print("history=temperature,rpm")
                 print("native-panels=\(panels) samples=\(state.samples.count) model=\(report.model) fans=\(report.fans.compactMap(\.rpm)) zones=\(report.zones.map(\.name)) writes=\(report.hardwareWrites)")

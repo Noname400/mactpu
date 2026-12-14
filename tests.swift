@@ -40,7 +40,7 @@ import Foundation
         precondition(!rollback.observe(closed: true, automatic: true))
         precondition(rollback.observe(closed: true, automatic: true))
         let cancelled = ContinuousClock.now
-        for (second, expired) in [(11, false), (13, true)] {
+        for (second, expired) in [(11, false), (12, true), (13, true)] {
             var check = ReturnCheck(start: cancelled)
             precondition(!check.observe(closed: true, automatic: true, now: cancelled.advanced(by: .seconds(10))))
             precondition(!check.queueExpired)

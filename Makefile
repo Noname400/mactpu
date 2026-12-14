@@ -45,8 +45,12 @@ install-turbo: .build/mactpu-turbo.pkg
 .build/control.o: control.c smc.h peer.h | .build
 	$(CC) -Wall -Wextra -Werror -O2 -c control.c -o $@
 
-$(GUI): Native.swift Turbo.swift App.swift Policy.swift Info.plist smc.h .build/smc.o .build/control.o .build/peer.o .build/mactpu-turbo.pkg .build/mactpu-remove.pkg Makefile
+$(GUI): Native.swift Turbo.swift App.swift Policy.swift Icons.swift Info.plist smc.h .build/smc.o .build/control.o .build/peer.o .build/mactpu-turbo.pkg .build/mactpu-remove.pkg Makefile
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
+	mkdir -p .build/icons/AppIcon.iconset
+	xcrun swift Icons.swift .build/icons
+	iconutil -c icns .build/icons/AppIcon.iconset -o $(APP)/Contents/Resources/AppIcon.icns
+	cp .build/icons/FanTemplate*.png $(APP)/Contents/Resources/
 	cp .build/mactpu-turbo.pkg .build/mactpu-remove.pkg $(APP)/Contents/Resources/
 	cp Info.plist $(APP)/Contents/
 	$(SWIFTC) -D NATIVE -O -import-objc-header smc.h Native.swift Turbo.swift App.swift Policy.swift .build/smc.o .build/control.o .build/peer.o -framework Security -framework IOKit -o $@

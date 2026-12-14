@@ -70,6 +70,7 @@ enum Cooling: Equatable {
     @Published private(set) var until: Date?
     @Published private(set) var message = ""
     @Published private(set) var stopping = false
+    private(set) var quitting = false
     var pending: Bool { mode != nil }
     private var failed = false
     private var fd: Int32 = -1
@@ -114,6 +115,7 @@ enum Cooling: Equatable {
         r.zones.contains { $0.name == "CPU" } && r.zones.contains { $0.name == "GPU" } && r.thermal != "unknown"
     }
     func start(_ r: Report, _ request: Cooling) {
+        guard !quitting else { return }
         refreshAccess()
         guard allowWrites, access == .ready, safe(r) else { message = "Проверьте службу, модель и датчики."; return }
         if pending {
@@ -148,25 +150,39 @@ enum Cooling: Equatable {
         shutdown(fd, SHUT_WR)
         message = "Возвращаем управление macOS…"
     }
+    func prepareToQuit() {
+        quitting = true
+        cancel()
+    }
+    enum Release { case waiting, confirmed, timeout }
+    func retryRelease() {
+        if quitting && stopping { rollback = ReturnCheck() }
+    }
+    func pollRelease() -> Release {
+        guard pending else { return .confirmed }
+        serviceFinished = serviceFinished || sessionClosed()
+        let isAutomatic = automatic
+        let restored = rollback.observe(closed: serviceFinished, automatic: isAutomatic)
+        if rollback.queueExpired { next = nil }
+        guard restored else {
+            guard rollback.queueExpired else { return .waiting }
+            message = "Возврат macOS не подтверждён. Новые запросы заблокированы. Проверьте вентиляторы."
+            return .timeout
+        }
+        close(fd); fd = -1; mactpu_smc_close(smc); smc = 0
+        stopping = false; mode = nil
+        message = "Управление у macOS."
+        return .confirmed
+    }
     func update(_ r: Report) {
+        guard !quitting else { return }
         if ContinuousClock.now >= nextCheck { refreshAccess() }
         if let current = mode {
             if !stopping && (access != .ready || !safe(r) || (until.map { $0 <= Date() } ?? false)) { cancel() }
             if !stopping, case .fixed = current, !r.permitsQuiet { cancel() }
             if stopping || controlPulse(fd) == 0 {
                 if !stopping { failed = true; retry = Date().addingTimeInterval(15); cancel() }
-                serviceFinished = serviceFinished || sessionClosed()
-                let restored = rollback.observe(closed: serviceFinished, automatic: automatic)
-                if rollback.queueExpired { next = nil }
-                guard restored else {
-                    if rollback.queueExpired {
-                        message = "Возврат macOS не подтверждён. Новые запросы заблокированы. Проверьте вентиляторы."
-                    }
-                    return
-                }
-                close(fd); fd = -1; mactpu_smc_close(smc); smc = 0
-                stopping = false; mode = nil
-                message = "Управление у macOS."
+                guard pollRelease() == .confirmed else { return }
                 if failed { message = "\(current.title): служба завершила запрос. Управление у macOS." }
                 let queued = next; next = nil
                 if let queued { start(r, queued) }

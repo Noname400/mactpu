@@ -9,7 +9,21 @@ import xml.etree.ElementTree as ET
 bundle = Path(os.environ.get('MACTPU_TEST_APP', '.build/mactpu.app'))
 binary = bundle / 'Contents/MacOS/mactpu'
 assert binary.is_file(), 'missing native application'
-minimum = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())['LSMinimumSystemVersion']
+info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
+minimum = info['LSMinimumSystemVersion']
+assert info.get('CFBundleIconFile') == 'AppIcon.icns', 'Missing app icon'
+resources = bundle / 'Contents/Resources'
+with tempfile.TemporaryDirectory() as folder:
+    icons = Path(folder) / 'AppIcon.iconset'
+    subprocess.run(['iconutil', '-c', 'iconset', str(resources / 'AppIcon.icns'), '-o', str(icons)], check=True)
+    for size in (16, 32, 128, 256, 512, 18):
+        for scale, suffix in [(1, ''), (2, '@2x')]:
+            png = (resources / f'FanTemplate{suffix}.png' if size == 18 else
+                   icons / f'icon_{size}x{size}{suffix}.png')
+            header = png.read_bytes()[:26]
+            assert header[16:24] == (size * scale).to_bytes(4, 'big') * 2, png
+            assert header[25] in (4, 6), png
+print('App icon and menu template: 1x/2x OK')
 for executable in (binary, Path('.build/mactpu'), Path('.build/mactpu-turbo')):
     load = subprocess.check_output(['xcrun', 'vtool', '-show-build', str(executable)], text=True)
     targets = [line.split()[1] for line in load.splitlines() if line.strip().startswith('minos ')]
@@ -64,5 +78,6 @@ print('Turbo: verified installer payload and UI state:', status)
 result = subprocess.run([str(binary), '--smoke-ui'], text=True, capture_output=True, timeout=25)
 assert result.returncode == 0 and 'native-panels=7 samples=2' in result.stdout, (result.stdout, result.stderr)
 assert 'diagnostics=ok notifications=off' in result.stdout
+assert 'shutdown=idle,release,timeout window=off' in result.stdout, 'Missing shutdown checks'
 assert 'writes=false' in result.stdout and 'history=temperature,rpm' in result.stdout
 print(result.stdout.strip())
