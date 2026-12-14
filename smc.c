@@ -1,0 +1,61 @@
+// AppleSMC transport: key-info (9) and read-bytes (5) only.
+#include "smc.h"
+#include <IOKit/IOKitLib.h>
+#include <math.h>
+#include <string.h>
+
+static uint32_t fourcc(const char *key) {
+    uint32_t value = 0;
+    for (int i = 0; i < 4; i++) value = (value << 8) | (unsigned char)key[i];
+    return value;
+}
+
+uint32_t mactpu_smc_open(void) {
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
+    if (!service) return 0;
+    io_connect_t connection = 0;
+    kern_return_t rc = IOServiceOpen(service, mach_task_self(), 0, &connection);
+    IOObjectRelease(service);
+    return rc == KERN_SUCCESS ? connection : 0;
+}
+
+void mactpu_smc_close(uint32_t connection) {
+    if (connection) IOServiceClose(connection);
+}
+
+static int call(uint32_t connection, const uint8_t in[80], uint8_t out[80]) {
+    memset(out, 0, 80);
+    size_t size = 80;
+    return IOConnectCallStructMethod(connection, 2, in, 80, out, &size) == KERN_SUCCESS
+        && size == 80 && out[40] == 0;
+}
+
+double mactpu_smc_read(uint32_t connection, const char *key) {
+    if (!connection || !key || strlen(key) != 4) return NAN;
+    uint8_t in[80] = {0}, out[80];
+    const uint32_t id = fourcc(key);
+    memcpy(in, &id, sizeof id);
+    in[42] = 9;
+    if (!call(connection, in, out)) return NAN;
+    uint32_t length, type;
+    memcpy(&length, out + 28, sizeof length);
+    memcpy(&type, out + 32, sizeof type);
+    if (length == 0 || length > 32) return NAN;
+    memcpy(in + 28, &length, sizeof length);
+    in[42] = 5;
+    if (!call(connection, in, out)) return NAN;
+    const uint8_t *p = out + 48;
+    if (type == fourcc("flt ") && length == 4) {
+        float value;
+        memcpy(&value, p, sizeof value);
+        return value;
+    }
+    if (type == fourcc("ui8 ") && length == 1) return p[0];
+    if (length == 2) {
+        const uint16_t v = ((uint16_t)p[0] << 8) | p[1];
+        if (type == fourcc("fpe2")) return v / 4.0;
+        if (type == fourcc("sp78")) return (int16_t)v / 256.0;
+        if (type == fourcc("ui16")) return v;
+    }
+    return NAN;
+}
