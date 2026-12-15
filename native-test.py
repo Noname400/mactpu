@@ -11,6 +11,7 @@ binary = bundle / 'Contents/MacOS/mactpu'
 assert binary.is_file(), 'missing native application'
 info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
 minimum = info['LSMinimumSystemVersion']
+assert info.get('LSUIElement') is True, 'mactpu must run without a Dock icon'
 assert info.get('CFBundleIconFile') == 'AppIcon.icns', 'Missing app icon'
 resources = bundle / 'Contents/Resources'
 with tempfile.TemporaryDirectory() as folder:
