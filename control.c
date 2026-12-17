@@ -19,7 +19,8 @@ int controlOpen(int mode) {
         close(fd); return -1;
     }
     if (!trustedPeer(fd,MACTPU_SERVICE)) { close(fd); return -2; }
-    if (send(fd,&mode,sizeof mode,0)!=sizeof mode) { close(fd); return -1; }
+    int request=mode ? mode : MACTPU_CHECK_RECOVERY;
+    if (send(fd,&request,sizeof request,0)!=sizeof request) { close(fd); return -1; }
     if (!mode) {
         struct pollfd p={fd,POLLIN,0};
         char reply[4];

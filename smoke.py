@@ -27,7 +27,7 @@ def expect(text):
 
 try:
     expect('Режим: Умный')
-    for key, title in [('2', 'Тихий'), ('3', 'Выключено'), ('1', 'Умный')]:
+    for key, title in [('2', 'Тихий'), ('3', 'macOS'), ('1', 'Умный')]:
         os.write(master, (key + '\n').encode())
         expect('Режим: ' + title)
     os.write(master, b'q\n')

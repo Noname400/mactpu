@@ -28,12 +28,12 @@ install-turbo: .build/mactpu-turbo.pkg
 	chmod 1755 "$$stage"; \
 	xattr -c "$$stage/local.mactpu.turbo"; \
 	pkgbuild --root "$$stage" --ownership recommended --identifier local.mactpu.turbo \
-	  --scripts installer --version 3.0 --install-location /Library/PrivilegedHelperTools $@
+	  --scripts installer --version 3.1 --install-location /Library/PrivilegedHelperTools $@
 
 .build/mactpu-remove.pkg: installer/preinstall uninstaller/postinstall Makefile | .build
 	@set -eu; stage=$$(mktemp -d .build/remove-pkg.XXXXXX); trap 'rm -rf "$$stage"' EXIT; \
 	/usr/bin/install -m 755 installer/preinstall uninstaller/postinstall "$$stage/"; \
-	pkgbuild --nopayload --scripts "$$stage" --identifier local.mactpu.remove --version 3.0 $@
+	pkgbuild --nopayload --scripts "$$stage" --identifier local.mactpu.remove --version 3.1 $@
 
 .build/peer.o: peer.c peer.h | .build
 	$(CC) -Wall -Wextra -Werror -O2 -c peer.c -o $@
@@ -69,9 +69,14 @@ $(GUI): Native.swift Turbo.swift App.swift Policy.swift Icons.swift Info.plist s
 .build/tests: tests.swift Policy.swift Makefile | .build
 	$(SWIFTC) Policy.swift tests.swift -o $@
 
-test: .build/tests .build/mactpu app .build/turbo-test .build/peer-test
+# No SMC, control or peer objects: session tests link only the fake transport.
+.build/session-tests: session-tests.swift Turbo.swift Policy.swift App.swift Makefile | .build
+	$(SWIFTC) -D NATIVE session-tests.swift Turbo.swift Policy.swift App.swift -o $@
+
+test: .build/tests .build/mactpu app .build/turbo-test .build/peer-test .build/session-tests
 	.build/peer-test
 	.build/tests
+	.build/session-tests
 	.build/turbo-test
 	.build/mactpu-turbo --supports-quiet
 	.build/mactpu-turbo --probe

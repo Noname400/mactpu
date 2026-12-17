@@ -28,11 +28,13 @@ struct ReturnCheck {
     }
 }
 
+let validTemperature = 5.0...125.0
+
 struct HeatTrigger {
     private var hot = 0, cool = 0
     private(set) var active = false
     mutating func update(_ temperature: Double?, urgent: Bool) -> Bool {
-        guard let t = temperature, (5...115).contains(t) else { self = HeatTrigger(); return false }
+        guard let t = temperature, validTemperature.contains(t) else { self = HeatTrigger(); return false }
         hot = t >= 85 ? hot + 1 : 0
         cool = t <= 75 && !urgent ? cool + 1 : 0
         if urgent || t >= 90 || hot >= 2 { active = true }
@@ -47,7 +49,7 @@ enum Profile: String, CaseIterable {
         switch self {
         case .smart: "Умный"
         case .quiet: "Тихий"
-        case .off: "Выключено"
+        case .off: "macOS"
         }
     }
 }
@@ -80,7 +82,7 @@ func plan(_ profile: Profile, _ thermal: ProcessInfo.ThermalState,
           _ temperature: Double?, _ trend: Double?, _ fans: [Fan]) -> Plan {
     guard profile == .smart,
           thermal == .nominal || thermal == .fair,
-          let t = temperature, (15...115).contains(t), !fans.isEmpty else { return .system }
+          let t = temperature, validTemperature.contains(t), !fans.isEmpty else { return .system }
     let fraction: Double
     if t >= 90 { fraction = 0.65 }
     else if t >= 83 { fraction = 0.45 }

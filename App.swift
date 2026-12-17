@@ -15,6 +15,15 @@ struct Zone: Codable {
     let celsius: Double
 }
 
+enum FanMode {
+    case automatic, manual, unknown
+    static func read(_ value: (String) -> Double) -> FanMode {
+        let flags = [value("Ftst"), value("F0Md"), value("F1Md")]
+        guard flags.allSatisfy({ $0 == 0 || $0 == 1 }) else { return .unknown }
+        return flags.contains(1) ? .manual : .automatic
+    }
+}
+
 struct Report: Codable {
     let profile, model, chip, thermal: String
     let smcConnected: Bool
@@ -29,7 +38,10 @@ struct Report: Codable {
     var sampledAt = ContinuousClock.now
     var applications: [CPUProcess] = []
     var trend: Double? = nil
+    var fanMode: FanMode = .unknown
     var age: Duration { sampledAt.duration(to: .now) }
+    var fresh: Bool { age >= .zero && age < .seconds(5) }
+    var highPressure: Bool { thermal == "serious" || thermal == "critical" }
     var permitsQuiet: Bool { quietAllowed(thermal, zones.map(\.celsius), trend, age) }
 
     private enum CodingKeys: String, CodingKey {
@@ -67,7 +79,7 @@ final class Monitor {
             probes = []
         }
         return probes.compactMap { name, keys in
-            keys.compactMap { key in read(key, 5...125).map { Zone(name: name, key: key, celsius: $0) } }
+            keys.compactMap { key in read(key, validTemperature).map { Zone(name: name, key: key, celsius: $0) } }
                 .max { $0.celsius < $1.celsius }
         }
     }
@@ -130,9 +142,15 @@ final class Monitor {
         } else if count == nil || hot == nil {
             advice = "Часть датчиков недоступна. Не делайте выводов по отсутствующим показаниям."
         } else { advice = "Оставьте управление вентиляторами macOS." }
+        var fanMode = FanMode.unknown
+        #if NATIVE
+        if model == "Mac16,5", count == 2 {
+            fanMode = FanMode.read { mactpu_smc_read(connection, $0) }
+        }
+        #endif
         return Report(profile: profile.rawValue, model: model, chip: chip, thermal: state,
             smcConnected: connection != 0, fanCount: count, fans: fans, zones: zones, processes: jobs,
-            recommendation: advice, recommendedRPM: target, sampledAt: sampledAt, applications: applications, trend: trend)
+            recommendation: advice, recommendedRPM: target, sampledAt: sampledAt, applications: applications, trend: trend, fanMode: fanMode)
     }
 }
 
@@ -161,7 +179,7 @@ final class Monitor {
         } else {
             while true {
                 print("\u{001B}[2J\u{001B}[H" + render(monitor.sample(profile), profile))
-                print("1 Умный · 2 Тихий · 3 Выключено · q Выход (Enter)")
+                print("1 Умный · 2 Тихий · 3 macOS · q Выход (Enter)")
                 fflush(stdout)
                 var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
                 let ready = poll(&input, 1, 2000)

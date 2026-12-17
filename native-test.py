@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory() as folder:
     helper = payload / 'local.mactpu.turbo'
     assert helper.read_bytes() == Path('.build/mactpu-turbo').read_bytes()
     assert helper.stat().st_mode & 0o7777 == 0o755
-    assert info.get('version') == '3.0'
+    assert info.get('version') == '3.1'
     assert (root / 'Scripts/preinstall').read_bytes() == Path('installer/preinstall').read_bytes()
     assert (root / 'Scripts/postinstall').read_bytes() == Path('installer/postinstall').read_bytes()
     removal = bundle / 'Contents/Resources/mactpu-remove.pkg'

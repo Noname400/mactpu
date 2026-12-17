@@ -51,7 +51,10 @@ static int put(const char *key,double value) {
     int ok=turboWrite(smc,key,value);
     return ok;
 }
-static void pauseMs(unsigned ms) { usleep(ms*1000); }
+static void pauseMs(unsigned ms) {
+    struct timespec delay={ms/1000,(long)(ms%1000)*1000000};
+    while (nanosleep(&delay,&delay)<0 && errno==EINTR) {}
+}
 static const TurboIO io={get,put,alive,pauseMs};
 static int matches(const char *key,const char *expected) {
     char buffer[128]; size_t size=sizeof buffer;
@@ -61,12 +64,13 @@ static int supported(void) {
     return matches("hw.model","Mac16,5") && matches("kern.osversion","26B131") &&
            get("F0Mx")==5777 && get("F1Mx")==5777;
 }
+enum { START_FAILED=7 };
 static int run(int armed) {
     smc=mactpu_smc_open();
     if (!smc || !supported() || !turboReady(&io) || !alive()) return 2;
     if (write(armed,"A",1)!=1) return 2;
     close(armed);
-    if (quietRPM ? !fixedStart(&io,quietRPM) : !turboStart(&io)) return 3;
+    if (quietRPM ? !fixedStart(&io,quietRPM) : !turboStart(&io)) return START_FAILED;
     const int target=quietRPM ? quietRPM : 5777;
     int confirmed=0;
     const uint64_t ramp=now()+20000000000ULL;
@@ -101,7 +105,7 @@ static int serve(const char *uid) {
         if (!getpeereid(fd,&user,&group) && user==owner && consoleOwner() &&
             poll(&p,1,500)>0 && recv(fd,&mode,sizeof mode,MSG_DONTWAIT)==sizeof mode &&
             trustedPeer(fd,MACTPU_CLIENT)) {
-            if (mode==0) {
+            if (mode==0 || mode==MACTPU_CHECK_RECOVERY) {
                 // Handshake only: no worker, no SMC.
                 send(fd,MACTPU_HELLO,4,MSG_DONTWAIT);
             } else if (!worker && (mode==120 || mode==300 || mode==-1 || (mode>=1350 && mode<=5777))) {
@@ -157,7 +161,9 @@ int main(int argc,char **argv) {
     if (child<0) return 66;
     if (!child) {
         close(fd[0]); int result=run(fd[1]);
-        if (result!=2) turboRestore(&io);
+        // startFans already restores a partial start. The supervisor also
+        // verifies every armed session, even if the worker exits abnormally.
+        if (result!=2 && result!=START_FAILED && !turboRestore(&io)) result=5;
         _exit(result);
     }
     close(fd[1]);
@@ -166,12 +172,11 @@ int main(int argc,char **argv) {
         pid_t done=waitpid(child,&status,WNOHANG);
         if (done==child) break;
         if (done<0 && errno!=EINTR) return 67;
-        // Allow the worker's 250 ms poll, delayed SMC reset and 12 stable
-        // readings before falling back to the supervisor's own restore.
+        // Allow a 250 ms poll, 5 s pending-write window and 12 stable reads.
         if (!connected()) stop=1;
         if (!alive()) {
             if (!grace) kill(child,SIGTERM);
-            if (++grace>30) kill(child,SIGKILL);
+            if (++grace>70) kill(child,SIGKILL);
         }
         pauseMs(100);
     }
@@ -179,8 +184,10 @@ int main(int argc,char **argv) {
     do { n=read(fd[0],&flag,1); } while(n<0 && errno==EINTR);
     if (n==1) {
         smc=mactpu_smc_open();
-        if (!smc || !turboRestore(&io)) return 5;
+        if (!smc) return 5;
+        int restored=WIFEXITED(status) ? turboRestore(&io) : turboRestorePending(&io);
         mactpu_smc_close(smc);
+        if (!restored) return 5;
     }
     return WIFEXITED(status)?WEXITSTATUS(status):3;
 }

@@ -6,7 +6,7 @@
 
 static double mode[2], target[2], lock, count, speed[2];
 static int writes, failSecond, stuck, cancel, delayed;
-static int latch, busy, cancelDuringLatch;
+static int latch, busy, cancelDuringLatch, delayMode, modeTicks, elapsed;
 static double temperature=55;
 static double performance=55;
 static double readKey(const char *key) {
@@ -32,6 +32,7 @@ static int setKey(const char *key, double value) {
     int i=key[1]-'0'; assert(i==0 || i==1);
     if (!strcmp(key+2,"Md")) {
         if (value && busy>0) { busy--; return 0; }
+        if (value && i==1 && delayMode) { modeTicks=50; return 1; }
         if (!value && stuck) return 0;
         mode[i]=value; return 1;
     }
@@ -41,7 +42,11 @@ static int setKey(const char *key, double value) {
 }
 static int alive(void) {return !cancel;}
 static void pauseMs(unsigned ms) {
-    (void)ms;
+    elapsed+=ms;
+    if (modeTicks>0) {
+        cancel=1;
+        if (--modeTicks==0) mode[1]=1;
+    }
     if (latch>0) {
         if (cancelDuringLatch) cancel=1;
         if (--latch==0) lock=1;
@@ -94,7 +99,26 @@ int main(void) {
     latch=6; cancelDuringLatch=1;
     assert(!turboStart(&io));
     assert(latch==0 && !lock && !mode[0] && !mode[1]);
+    for (int ticks=45; ticks<=50; ticks+=5) {
+        cancel=0; latch=ticks;
+        assert(!turboStart(&io));
+        assert(latch==0 && !lock && !mode[0] && !mode[1]);
+        assert(turboReady(&io));
+    }
     cancelDuringLatch=0; cancel=0;
+    delayMode=1;
+    assert(!turboStart(&io) && modeTicks==0 && turboReady(&io));
+    delayMode=0; cancel=0;
+    // Supervisor cannot know whether a crashed worker left an accepted write.
+    elapsed=0;
+    assert(turboRestorePending(&io) && elapsed>=6100 && elapsed<7000);
+    elapsed=0;
+    assert(turboRestore(&io) && elapsed==1100);
+    speed[0]=5550; speed[1]=6100;
+    assert(turboReady(&io));
+    speed[0]=5800; assert(!turboReady(&io));
+    speed[0]=5400; speed[1]=5800;
+    target[0]=5501; assert(!turboReady(&io)); target[0]=1500;
     assert(turboStart(&io)); stuck=1; assert(!turboRestore(&io));
     puts("Turbo: max per fan, RPM verification, veto, cancel and rollback passed");
 }

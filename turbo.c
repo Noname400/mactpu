@@ -7,6 +7,7 @@ static const char *const limits[] = {"F0Mx", "F1Mx"};
 static const char *const floors[] = {"F0Mn", "F1Mn"};
 static const char *const speeds[] = {"F0Ac", "F1Ac"};
 static const char *const targets[] = {"F0Tg", "F1Tg"};
+enum { WRITE_TICKS=50, STABLE_READS=12 };
 
 int turboReady(const TurboIO *io) {
     if (io->read("FNum") != 2 || io->read("Ftst") != 0) return 0;
@@ -14,17 +15,16 @@ int turboReady(const TurboIO *io) {
         double low=io->read(floors[i]), high=io->read(limits[i]);
         double rpm=io->read(speeds[i]), requested=io->read(targets[i]);
         if (io->read(modes[i]) != 0 || !(low>0 && low<high && high<=15000 &&
-            rpm>=0 && rpm<=high && requested>=0 && requested<=high)) return 0;
+            rpm>=0 && rpm<=1.05*high && requested>=0 && requested<=high)) return 0;
     }
     return 1;
 }
 
-static int set(const TurboIO *io, const char *key, double value, int attempts) {
+static int set(const TurboIO *io, const char *key, double value, int attempts, int *pending) {
     // Accepted writes can appear later. Do not reissue an accepted request.
-    int accepted=0;
     for (int n=0; n<attempts && io->alive(); n++) {
-        if (!accepted) accepted=io->write(key,value);
-        if (accepted && io->read(key)==value) return 1;
+        if (!*pending) *pending=io->write(key,value);
+        if (*pending && io->read(key)==value) { *pending=0; return 1; }
         io->pauseMs(100);
     }
     return 0;
@@ -46,21 +46,27 @@ int turboRecoverIdle(const TurboIO *io) {
     return 0;
 }
 
-int turboRestore(const TurboIO *io) {
-    // A single zero immediately after a failed start may be a stale read.
+static int restore(const TurboIO *io, int watch) {
+    // Reset immediately. An accepted, unobserved write can still arrive
+    // during the entire start window; earlier zeros alone are not proof.
     int stable=0;
-    for (int attempt=0; attempt<50; attempt++) {
+    for (int attempt=0; attempt<WRITE_TICKS+STABLE_READS; attempt++) {
+        int changed=0;
         for (int i=0; i<2; i++) {
-            if (io->read(modes[i])==1) io->write(modes[i],0);
+            if (io->read(modes[i])==1) { io->write(modes[i],0); changed=1; }
         }
-        if (io->read("Ftst")==1) io->write("Ftst",0);
+        if (io->read("Ftst")==1) { io->write("Ftst",0); changed=1; }
+        if (changed) stable=0;
         if (io->read("Ftst")==0 && io->read(modes[0])==0 && io->read(modes[1])==0) {
-            if (++stable==12) return 1;
+            if (attempt>=watch && ++stable>=STABLE_READS) return 1;
         } else stable=0;
         io->pauseMs(100);
     }
     return 0;
 }
+
+int turboRestore(const TurboIO *io) { return restore(io,0); }
+int turboRestorePending(const TurboIO *io) { return restore(io,WRITE_TICKS); }
 
 // Mac16,5: Tp readings intermittently drop to 0–2 together. Never use
 // those samples as temperatures. Te and GPU must remain valid throughout.
@@ -89,7 +95,8 @@ static int startFans(const TurboIO *io,int fixed) {
             if (!(fixed>=io->read(floors[i]) && fixed<=max[i] && fixed>=io->read(targets[i]))) return 0;
         }
     }
-    if (!set(io,"Ftst",1,50)) goto fail;
+    int pending=0;
+    if (!set(io,"Ftst",1,WRITE_TICKS,&pending)) goto fail;
     for (int n=0; n<30; n++) {
         if (!io->alive()) goto fail;
         io->pauseMs(100);
@@ -97,11 +104,11 @@ static int startFans(const TurboIO *io,int fixed) {
     for (int i=0; i<2; i++) {
         if (!io->alive() || io->read("Ftst")!=1 || io->read(limits[i])!=max[i] ||
             (fixed && (!quietSafe(io) || !(io->read(targets[i])<=fixed))) ||
-            !set(io,modes[i],1,50) || !set(io,targets[i],fixed?fixed:max[i],10)) goto fail;
+            !set(io,modes[i],1,WRITE_TICKS,&pending) || !set(io,targets[i],fixed?fixed:max[i],10,&pending)) goto fail;
     }
     return 1;
 fail:
-    turboRestore(io);
+    if (pending) turboRestorePending(io); else turboRestore(io);
     return 0;
 }
 

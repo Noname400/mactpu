@@ -57,7 +57,7 @@ private actor Reader {
     @Published var profile: Profile {
         didSet {
             defaults.set(profile.rawValue, forKey: "coolingProfile")
-            turbo.cancel()
+            turbo.profileChanged(from: oldValue, to: profile)
         }
     }
     init(defaults: UserDefaults = .standard) {
@@ -320,7 +320,7 @@ private struct Profiles: View {
             } else if model.turbo.pending {
                 Text("Смена режима отменяет текущий запрос.").foregroundStyle(.secondary)
             } else if model.profile == .off {
-                Text("Советы выключены. Охлаждение продолжает работать.")
+                Text("Автоматика mactpu выключена. Мониторинг продолжается.")
             } else if r.profile != model.profile.rawValue {
                 Text("Обновляем рекомендации…")
             } else if let target = r.recommendedRPM, safetyWarning(r.thermal, r.zones.map(\.name)) == nil {
@@ -432,7 +432,7 @@ private struct Workspace: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         HStack {
-                            Label(model.turbo.mode?.title ?? model.profile.title, systemImage: model.turbo.pending ? "fanblades" : "eye").foregroundStyle(.secondary)
+                            Label("Профиль: \(model.profile.title)", systemImage: "eye").foregroundStyle(.secondary)
                             Spacer()
                             if let date = model.samples.last?.id { Text(date, style: .time).foregroundStyle(.secondary) }
                         }
@@ -484,7 +484,7 @@ private struct Workspace: View {
             Text("Режим охлаждения").font(.headline)
             Profiles(model: model, r: r)
             ServicePanel(turbo: model.turbo)
-            Text("Умный: максимум по CPU/GPU после двух замеров от 85 °C, сразу при 90 °C или серьёзном нагреве macOS. MAX — до смены режима. Остудить — 2 минуты.").foregroundStyle(.secondary)
+            Text("Умный: максимум после двух замеров CPU/GPU от 85 °C, сразу от 90 °C или при сильном нагреве macOS. После пяти замеров до 75 °C включительно без сильного нагрева — возврат macOS. При сильном нагреве ручные режимы отменяются.").foregroundStyle(.secondary)
             ForEach(r.fans, id: \.id) { f in
                 LabeledContent("Диапазон № \(f.id + 1)", value: "\(f.min.map(String.init) ?? "—") – \(f.max.map(String.init) ?? "—") об/мин")
             }
@@ -512,7 +512,7 @@ private struct Compact: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let r = model.latest {
-                HStack { Text(r.chip).bold(); Spacer(); Text(model.turbo.mode?.title ?? model.profile.title).foregroundStyle(.secondary) }
+                HStack { Text(r.chip).bold(); Spacer(); Text("Профиль: \(model.profile.title)").foregroundStyle(.secondary) }
                 Summary(r: r); Divider(); FanList(r: r)
                 ScrollView { Profiles(model: model, r: r).frame(maxWidth: .infinity, alignment: .leading) }
                     .frame(height: model.profile == .quiet ? 290 : 185)

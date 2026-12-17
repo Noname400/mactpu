@@ -8,7 +8,7 @@ enum ServiceAccess: String {
     case blocked = "Нет разрешения macOS"
     case offline = "Нет связи со службой"
     case incompatible = "Подпись или версия не подтверждена"
-    case ready = "Служба 3 · Подпись проверена"
+    case ready = "Служба 3.1 · Подпись проверена"
 
     static func resolve(present: Bool, authorized: Bool, connected: Bool, incompatible: Bool = false) -> Self {
         guard present else { return .absent }
@@ -58,13 +58,15 @@ enum Cooling: Equatable {
     static var removalPackage: URL? { Bundle.main.url(forResource: "mactpu-remove", withExtension: "pkg") }
     static var installed: Bool { ServiceAccess.check() == .ready }
     static func supports(model: String, build: String?) -> Bool { model == "Mac16,5" && build == "26B131" }
-    private static let build = sysString("kern.osversion")
-    @Published private(set) var access = ServiceAccess.check()
-    private var nextCheck = ContinuousClock.now
+    private let build: String?
+    private let checkAccess: () -> ServiceAccess
+    private let now: () -> ContinuousClock.Instant
+    @Published private(set) var access: ServiceAccess
+    private var nextCheck: ContinuousClock.Instant
     private func refreshAccess() {
-        let checked = ServiceAccess.check()
+        let checked = checkAccess()
         if access != checked { access = checked }
-        nextCheck = .now.advanced(by: .seconds(checked == .ready ? 10 : 3))
+        nextCheck = now().advanced(by: .seconds(checked == .ready ? 10 : 3))
     }
     @Published private(set) var mode: Cooling?
     @Published private(set) var until: Date?
@@ -72,12 +74,14 @@ enum Cooling: Equatable {
     @Published private(set) var stopping = false
     private(set) var quitting = false
     var pending: Bool { mode != nil }
-    private var failed = false
+    private var releaseNote = ""
+    private var verified = false
+    private var pressureHandoff = false
     private var fd: Int32 = -1
     private var smc: UInt32 = 0
     private var heat = HeatTrigger()
     private var next: Cooling?
-    private var retry = Date.distantPast
+    private var retryAfter: ContinuousClock.Instant?
     private var rollback = ReturnCheck()
     private var serviceFinished = false
     private func sessionClosed() -> Bool {
@@ -87,8 +91,15 @@ enum Cooling: Equatable {
     }
     private var observer: NSObjectProtocol?
     private let allowWrites: Bool
-    init(allowWrites: Bool = true) {
+    init(allowWrites: Bool = true, build: String? = sysString("kern.osversion"),
+         checkAccess: @escaping () -> ServiceAccess = ServiceAccess.check,
+         now: @escaping () -> ContinuousClock.Instant = { .now }) {
         self.allowWrites = allowWrites
+        self.build = build
+        self.checkAccess = checkAccess
+        self.now = now
+        self.access = checkAccess()
+        self.nextCheck = now()
         observer = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.cancel() }
         }
@@ -96,7 +107,7 @@ enum Cooling: Equatable {
     func manageService(remove: Bool = false) {
         guard allowWrites, !pending, let pkg = remove ? Self.removalPackage : Self.package else { return }
         let alert = NSAlert()
-        alert.messageText = remove ? "Удалить службу mactpu?" : "Установить службу mactpu 3?"
+        alert.messageText = remove ? "Удалить службу mactpu?" : "Установить службу mactpu 3.1?"
         alert.informativeText = (remove
             ? "Управление вентиляторами станет недоступно. Приложение и его настройки сохранятся."
             : "Служба будет запускаться вместе с macOS. Команды доступны подписанному приложению текущей учётной записи.") + " Приложение закроется. Подтвердите действие в установщике macOS и откройте mactpu снова."
@@ -107,19 +118,39 @@ enum Cooling: Equatable {
         else { message = "Не удалось открыть установщик." }
     }
     private func value(_ key: String) -> Double { mactpu_smc_read(smc, key) }
-    private var automatic: Bool { value("Ftst") == 0 && value("F0Md") == 0 && value("F1Md") == 0 }
-    func compatible(_ r: Report) -> Bool { Self.supports(model: r.model, build: Self.build) }
+    private var automatic: Bool { FanMode.read(value) == .automatic }
+    func compatible(_ r: Report) -> Bool { Self.supports(model: r.model, build: build) }
+    enum Owner: String {
+        case system = "Управляет macOS"
+        case app = "Управляет mactpu"
+        case external = "Нештатный режим · авто не подтверждено"
+        case checking = "Проверяем управление…"
+        case returning = "Возврат macOS…"
+        case unknown = "Управление не подтверждено"
+    }
+    func owner(_ r: Report) -> Owner {
+        guard compatible(r), r.smcConnected, r.fanCount == 2, r.fresh else { return .unknown }
+        if stopping { return rollback.queueExpired ? .unknown : .returning }
+        if pending { return verified && r.fanMode == .manual ? .app : .checking }
+        switch r.fanMode {
+        case .automatic: return .system
+        case .manual: return .external
+        case .unknown: return .unknown
+        }
+    }
     func safe(_ r: Report) -> Bool {
-        compatible(r) && r.age < .seconds(5) && r.fanCount == 2 && r.fans.count == 2 && r.smcConnected &&
-        r.fans.allSatisfy { $0.max == 5777 && $0.rpm != nil } &&
-        r.zones.contains { $0.name == "CPU" } && r.zones.contains { $0.name == "GPU" } && r.thermal != "unknown"
+        compatible(r) && r.fresh && r.fanCount == 2 && r.fans.count == 2 && r.smcConnected &&
+        r.fans.allSatisfy { $0.max == 5777 && (0...5777 * 1.05).contains(Double($0.rpm ?? -1)) } &&
+        ["CPU", "GPU"].allSatisfy { name in r.zones.contains { $0.name == name && validTemperature.contains($0.celsius) } } &&
+        (r.thermal == "nominal" || r.thermal == "fair" || r.highPressure)
     }
     func start(_ r: Report, _ request: Cooling) {
-        guard !quitting else { return }
+        guard !quitting, !stopping else { return }
+        guard !r.highPressure || (request == .heat && !pressureHandoff) else { return }
         refreshAccess()
         guard allowWrites, access == .ready, safe(r) else { message = "Проверьте службу, модель и датчики."; return }
         if pending {
-            if !stopping && mode != request { cancel(); next = request }
+            if mode != request { cancel(); next = request }
             return
         }
         if case .fixed(let rpm) = request {
@@ -137,18 +168,26 @@ enum Cooling: Equatable {
         }
         fd = controlOpen(request.command)
         guard fd >= 0 else { access = .offline; message = "Нет связи со службой."; return }
-        failed = false
+        verified = false
         mode = request
         until = request.command < 0 ? nil : Date().addingTimeInterval(request.command > 300 ? 3600 : Double(request.command))
         message = "\(request.title) · Проверяем обороты…"
     }
-    func cancel() {
+    func profileChanged(from old: Profile, to profile: Profile) {
+        // Re-selecting the active profile must not cancel its own request.
+        // A temporary override or a queued request is still cancellable.
+        if profile == old, profile != .off, !stopping, (!pending || mode?.underlyingProfile == profile) { return }
+        if !pending { message = "" }
+        cancel()
+    }
+    func cancel(reason: String = "") {
         next = nil; heat = HeatTrigger()
         guard pending, !stopping else { return }
+        releaseNote = reason
         stopping = true; until = nil
-        rollback = ReturnCheck(); serviceFinished = false
+        rollback = ReturnCheck(start: now()); serviceFinished = false
         shutdown(fd, SHUT_WR)
-        message = "Возвращаем управление macOS…"
+        message = reason
     }
     func prepareToQuit() {
         quitting = true
@@ -156,14 +195,17 @@ enum Cooling: Equatable {
     }
     enum Release { case waiting, confirmed, timeout }
     func retryRelease() {
-        if quitting && stopping { rollback = ReturnCheck() }
+        if quitting && stopping { rollback = ReturnCheck(start: now()) }
     }
     func pollRelease() -> Release {
         guard pending else { return .confirmed }
         serviceFinished = serviceFinished || sessionClosed()
         let isAutomatic = automatic
-        let restored = rollback.observe(closed: serviceFinished, automatic: isAutomatic)
-        if rollback.queueExpired { next = nil }
+        let restored = rollback.observe(closed: serviceFinished, automatic: isAutomatic, now: now())
+        if rollback.queueExpired, next != nil {
+            next = nil
+            releaseNote = "Следующий режим отменён: возврат занял 12 с или больше."
+        }
         guard restored else {
             guard rollback.queueExpired else { return .waiting }
             message = "Возврат macOS не подтверждён. Новые запросы заблокированы. Проверьте вентиляторы."
@@ -171,35 +213,57 @@ enum Cooling: Equatable {
         }
         close(fd); fd = -1; mactpu_smc_close(smc); smc = 0
         stopping = false; mode = nil
-        message = "Управление у macOS."
+        message = releaseNote
         return .confirmed
+    }
+    private func connectionLost(_ current: Cooling) {
+        retryAfter = now().advanced(by: .seconds(15))
+        cancel(reason: "\(current.title): связь прервана. Пауза автоматики — 15 с.")
     }
     func update(_ r: Report) {
         guard !quitting else { return }
-        if ContinuousClock.now >= nextCheck { refreshAccess() }
+        if now() >= nextCheck { refreshAccess() }
+        if r.fresh && (r.thermal == "nominal" || r.thermal == "fair") { pressureHandoff = false }
         if let current = mode {
-            if !stopping && (access != .ready || !safe(r) || (until.map { $0 <= Date() } ?? false)) { cancel() }
-            if !stopping, case .fixed = current, !r.permitsQuiet { cancel() }
-            if stopping || controlPulse(fd) == 0 {
-                if !stopping { failed = true; retry = Date().addingTimeInterval(15); cancel() }
+            // Detect a lost session before a concurrent safety cancellation
+            // can hide it. An expected EOF during release is not a failure.
+            if !stopping && (access != .ready || sessionClosed()) { connectionLost(current) }
+            if r.highPressure && (current != .heat || next != nil) {
+                pressureHandoff = true
+                cancel(reason: "Ручное управление отменено из-за нагрева.")
+            }
+            if access != .ready || !safe(r) {
+                cancel(reason: "Режим прерван: проверьте службу и показания датчиков.")
+            } else if let until, until <= Date() { cancel() }
+            if !stopping, case .fixed = current, !r.permitsQuiet { cancel(reason: "Фиксация снята для защиты от нагрева.") }
+            if !stopping && controlPulse(fd) == 0 { connectionLost(current) }
+            if stopping {
                 guard pollRelease() == .confirmed else { return }
-                if failed { message = "\(current.title): служба завершила запрос. Управление у macOS." }
                 let queued = next; next = nil
                 if let queued { start(r, queued) }
                 return
             }
             let target = current.command > 300 ? Double(current.command) : 5777
-            let confirmed = value("Ftst") == 1 && r.fans.allSatisfy { fan in
+            verified = value("Ftst") == 1 && r.fans.allSatisfy { fan in
                 value("F\(fan.id)Md") == 1 && value("F\(fan.id)Tg") == target && abs(Double(fan.rpm ?? 0) - target) <= target * 0.05
             }
-            message = current.title + (confirmed ? " · Обороты подтверждены" : " · Проверяем обороты…")
+            message = current.title + (verified ? " · Обороты подтверждены" : " · Проверяем обороты…")
             if current != .heat { return }
         }
-        guard allowWrites, r.profile == "smart", access == .ready, safe(r) else { heat = HeatTrigger(); return }
+        if let retryAfter {
+            guard now() >= retryAfter else { heat = HeatTrigger(); return }
+            self.retryAfter = nil
+            if !pending { message = "" }
+        }
+        guard allowWrites, r.profile == Profile.smart.rawValue, access == .ready, safe(r), !pressureHandoff else {
+            heat = HeatTrigger(); return
+        }
         let peak = r.zones.filter { $0.name == "CPU" || $0.name == "GPU" }.map(\.celsius).max()
-        let hot = heat.update(peak, urgent: ["serious", "critical"].contains(r.thermal))
-        if hot && !pending && Date() >= retry { start(r, .heat) }
-        else if !hot && mode == .heat { cancel() }
+        let hot = heat.update(peak, urgent: r.highPressure)
+        if hot && !pending {
+            start(r, .heat)
+            if !pending { heat = HeatTrigger() }
+        } else if !hot && mode == .heat { cancel() }
     }
 }
 
@@ -212,6 +276,11 @@ struct TurboControl: View {
             if let warning = safetyWarning(report.thermal, report.zones.map(\.name)) {
                 Label(warning, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                let owner = turbo.owner(report)
+                Label(owner.rawValue, systemImage: "fanblades")
+                    .font(.headline).foregroundStyle(owner == .external || owner == .unknown ? Color.orange : Color.primary)
             }
             HStack {
                 Label(turbo.access.rawValue, systemImage: turbo.access == .ready ? "checkmark.shield" : "lock")
@@ -236,9 +305,15 @@ struct TurboControl: View {
                         }.buttonStyle(.borderedProminent).tint(turbo.mode == choice ? .orange : .accentColor)
                             .accessibilityAddTraits(turbo.mode == choice ? .isSelected : [])
                     }
-                }.disabled(turbo.stopping || !turbo.safe(report))
+                }.disabled(turbo.stopping || report.highPressure || !turbo.safe(report))
             }
-            if !turbo.message.isEmpty { Text(turbo.message).font(.callout).fixedSize(horizontal: false, vertical: true) }
+            if !turbo.message.isEmpty {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    if !turbo.pending || turbo.stopping || report.fresh {
+                        Text(turbo.message).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
         }
     }
 }
@@ -249,7 +324,7 @@ struct ServicePanel: View {
         DisclosureGroup("Системная служба") {
             VStack(alignment: .leading, spacing: 8) {
                 LabeledContent("Состояние", value: turbo.access.rawValue)
-                Text("Версия в приложении: 3.0 · Проверка подписи в обе стороны")
+                Text("Версия в приложении: 3.1 · Проверка подписи в обе стороны")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button("Настройки macOS…") { SMAppService.openSystemSettingsLoginItems() }

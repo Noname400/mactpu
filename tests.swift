@@ -33,6 +33,16 @@ import Foundation
         precondition(heat.update(60, urgent: true))
         precondition(heat.update(nil, urgent: false) == false)
         precondition(heat.update(90, urgent: false))
+        for peak in [116.0, 125.0] {
+            var high = HeatTrigger()
+            precondition(high.update(peak, urgent: false), "valid high temperature must request MAX")
+            precondition(high.update(peak, urgent: true))
+            precondition(plan(.smart, .nominal, peak, nil, fans) != .system)
+        }
+        for invalid in [4.9, 125.1, Double.nan, Double.infinity] {
+            precondition(!heat.update(invalid, urgent: true))
+        }
+        precondition(Profile.off.rawValue == "off" && Profile.off.title == "macOS")
         var rollback = ReturnCheck()
         precondition(!rollback.observe(closed: false, automatic: true))
         precondition(!rollback.observe(closed: true, automatic: true))

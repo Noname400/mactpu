@@ -12,6 +12,7 @@ int turboRecoverIdle(const TurboIO *io);
 int turboStart(const TurboIO *io);
 int turboConfirmed(const TurboIO *io);
 int turboRestore(const TurboIO *io);
+int turboRestorePending(const TurboIO *io);
 int quietSafe(const TurboIO *io);
 int fixedStart(const TurboIO *io, int rpm);
 int fixedConfirmed(const TurboIO *io, int rpm);
